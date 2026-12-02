@@ -46,6 +46,9 @@ def transform_and_build():
         job_name=TRANSFORM_JOB_NAME,
         deferrable=True,
         execution_timeout=timedelta(hours=1),
+        # Databricks sometimes refuses new runs for half an hour or so (FEATURE_DISABLED): wait it out.
+        retries=3,
+        retry_delay=timedelta(minutes=20),
     )
 
     @task.bash(execution_timeout=timedelta(minutes=10))
