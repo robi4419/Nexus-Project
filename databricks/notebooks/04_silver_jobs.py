@@ -9,7 +9,8 @@
 # MAGIC    fields to one shared set of columns; `UNION ALL` stacks them.
 # MAGIC 2. **History:** when each job was first and last seen, in how many runs, and whether it's still listed.
 # MAGIC 3. **`silver.jobs`:** the latest version of each job, with plain-text description, seniority, `is_remote`,
-# MAGIC    `expires_at` and salary in yearly USD (as-of join to `silver.fx_rates`). Expired Himalayas jobs are left out.
+# MAGIC    `expires_at` and salary in yearly USD (as-of join to `silver.fx_rates`). Expired Himalayas jobs are left out,
+# MAGIC    and so are jobs without a company name (gold needs one for `dim_company`).
 # MAGIC 4. **Bridge tables:** `silver.job_types` and `silver.job_locations`. Each source's job types are mapped to ours
 # MAGIC    through `silver.ref_job_types`; locations are found by `transform/locations.py`.
 # MAGIC
@@ -245,8 +246,8 @@ spark.sql(f"""
 
 # COMMAND ----------
 
-# The latest version of each job. The expiry filter comes after picking the latest version, so an older copy can't
-# stand in for a job whose latest copy has expired.
+# The latest version of each job. The filters come after picking the latest version, so an older copy can't stand in
+# for a job whose latest copy has expired or lost its company name.
 spark.sql(f"""
     CREATE OR REPLACE TEMP VIEW latest_observations AS
     SELECT *
@@ -256,7 +257,9 @@ spark.sql(f"""
         QUALIFY ROW_NUMBER() OVER (PARTITION BY source, source_job_id ORDER BY landed_at DESC, run_id DESC) = 1
     )
     -- API terms: expired Himalayas jobs are left out (bronze retention normally removed them already)
-    WHERE expires_at IS NULL OR expires_at > current_timestamp()
+    WHERE (expires_at IS NULL OR expires_at > current_timestamp())
+        -- Himalayas sometimes sends companyName null (1 of about 66,000 jobs on 2026-12-03); a check caps the share
+        AND company_name IS NOT NULL
 """)
 
 # Each job's own level values that levels.csv lists, and the highest of them mapped to ours: the seniority fallback

@@ -73,12 +73,10 @@ check(
     """,
 )
 
-# Per source: silver jobs / distinct jobs in bronze. A Himalayas job counts only while its latest copy hasn't expired.
-check(
-    "error",
-    "jobs: silver job count equals distinct jobs in bronze, per source",
-    f"""
-    WITH jobicy AS (
+# Each job's latest copy in bronze, as silver picks it, without the Himalayas jobs whose latest copy has expired.
+# Shared by the next two checks: start their SQL with `WITH {BRONZE_LATEST}`.
+BRONZE_LATEST = f"""
+    jobicy AS (
         SELECT landed_at, explode(cast(body:jobs AS ARRAY<VARIANT>)) AS job FROM {bronze}.jobicy_raw
     ),
     arbeitnow AS (
@@ -88,20 +86,53 @@ check(
         SELECT landed_at, explode(cast(body:jobs AS ARRAY<VARIANT>)) AS job FROM {bronze}.himalayas_raw
     ),
     bronze_jobs AS (
-        SELECT 'jobicy' AS source, job:id::STRING AS source_job_id, landed_at, CAST(NULL AS TIMESTAMP) AS expires_at
+        SELECT 'jobicy' AS source, job:id::STRING AS source_job_id, landed_at, CAST(NULL AS TIMESTAMP) AS expires_at,
+            job:companyName::STRING AS company_name
         FROM jobicy
         UNION ALL
-        SELECT 'arbeitnow', job:slug::STRING, landed_at, NULL FROM arbeitnow
+        SELECT 'arbeitnow', job:slug::STRING, landed_at, NULL, job:company_name::STRING FROM arbeitnow
         UNION ALL
-        SELECT 'himalayas', job:guid::STRING, landed_at, timestamp_seconds(job:expiryDate::BIGINT) FROM himalayas
+        SELECT 'himalayas', job:guid::STRING, landed_at, timestamp_seconds(job:expiryDate::BIGINT),
+            job:companyName::STRING
+        FROM himalayas
     ),
-    bronze_counts AS (
-        SELECT source, count_if(latest_expiry IS NULL OR latest_expiry > current_timestamp()) AS in_bronze
+    bronze_latest AS (
+        SELECT source, source_job_id, latest.company_name
         FROM (
-            SELECT source, source_job_id, max_by(expires_at, landed_at) AS latest_expiry
+            SELECT source, source_job_id, max_by(struct(expires_at, company_name), landed_at) AS latest
             FROM bronze_jobs
             GROUP BY source, source_job_id
         )
+        WHERE latest.expires_at IS NULL OR latest.expires_at > current_timestamp()
+    )
+"""
+
+# Silver leaves out jobs without a company name. Usually a stray one, but every job of a source would mean a renamed
+# field: that would also pass the count check below, so it fails here.
+check(
+    "error",
+    "jobs: at most 1% of each source's jobs left out for no company name",
+    f"""
+    WITH {BRONZE_LATEST}
+    SELECT array_join(sort_array(collect_list(format_string('%s %d of %d', source, missing, jobs))), ', ') AS value,
+        bool_and(missing <= 0.01 * jobs) AS passed
+    FROM (
+        SELECT source, count(*) AS jobs, count_if(company_name IS NULL) AS missing
+        FROM bronze_latest
+        GROUP BY source
+    )
+""",
+)
+
+# Per source: silver jobs / distinct jobs in bronze that silver keeps (not expired, with a company name).
+check(
+    "error",
+    "jobs: silver job count equals distinct jobs in bronze, per source",
+    f"""
+    WITH {BRONZE_LATEST},
+    bronze_counts AS (
+        SELECT source, count_if(company_name IS NOT NULL) AS in_bronze
+        FROM bronze_latest
         GROUP BY source
     ),
     silver_counts AS (
